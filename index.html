@@ -148,6 +148,8 @@ td.state{width:1%}
 tr.hl td{background:var(--hl-bg)}
 .pill.split{background:var(--hl-pill);color:var(--hl-ink)}
 .pill.none{color:var(--faint);padding-inline:4px}
+.pill.num{background:var(--accent-weak);color:var(--accent)}
+td.renamed{font-weight:700;color:var(--accent)}
 
 @media (prefers-reduced-motion:reduce){*{transition:none!important}}
 </style>
@@ -675,7 +677,8 @@ const SPLIT_SAMPLE = [
   {orderNo:"1000000001", name:"홍길동", contact:"010-0000-0000", addr:"서울 중구 세종대로 110 (예시 주소)", qty:"2", opt:"국내산 통배추 2통(1통3kg이상)"},
   {orderNo:"1000000002", name:"김예시", contact:"010-1111-2222", addr:"경기 수원시 팔달구 효원로 1 (예시 주소)", qty:"1", opt:"무10kg(약5-7개입)"},
   {orderNo:"1000000003/1000000004", name:"박샘플", contact:"010-3333-4444", addr:"부산 해운대구 해운대해변로 264 (예시 주소)", qty:"1", opt:"국내산 통배추 2통(1통3kg이상),무1.5kg이상(1개입)x2"},
-  {orderNo:"1000000005", name:"이보통", contact:"010-5555-6666", addr:"대전 서구 둔산로 100 (예시 주소)", qty:"1", opt:"(세척)절단대파1kg"}
+  {orderNo:"1000000005", name:"이보통", contact:"010-5555-6666", addr:"대전 서구 둔산로 100 (예시 주소)", qty:"1", opt:"(세척)절단대파1kg"},
+  {orderNo:"1000000006", name:"이보통", contact:"010-5555-6666", addr:"대전 서구 둔산로 100 (예시 주소)", qty:"1", opt:"천수무6-7kg(약4-8개입)"}
 ];
 
 /* 괄호 안 쉼표는 나누지 않음: "묶음(양파, 대파),무1kg" → ["묶음(양파, 대파)", "무1kg"] */
@@ -709,8 +712,24 @@ function planOrder(rec){
     else outs.push({...p});
   }
   const changed = outs.length > 1;
-  outs.forEach((o,i) => { o.name = changed ? `${rec.name}-${i+1}` : rec.name; });
-  return {rec, outs, changed, issues};
+  const key = rec.key != null ? rec.key : [rec.name, rec.contact, rec.addr].map(v => String(v==null?"":v).trim()).join("\u0001");
+  return {rec, outs, changed, issues, key};
+}
+
+/* 규칙 4: 수취인명~주소(B~F)가 같은 줄끼리는 주문번호와 상관없이 이름 뒤에 -1, -2 … (분리된 줄 포함, 시트 순서대로) */
+function nameLines(plans){
+  const total = new Map(), seen = new Map();
+  for(const p of plans) if(!p.blank) total.set(p.key, (total.get(p.key) || 0) + p.outs.length);
+  for(const p of plans){
+    if(p.blank) continue;
+    const n = total.get(p.key);
+    for(const o of p.outs){
+      if(n > 1){ const k = (seen.get(p.key) || 0) + 1; seen.set(p.key, k); o.name = `${p.rec.name}-${k}`; }
+      else o.name = p.rec.name;
+    }
+    p.renamed = !p.changed && p.outs[0].name !== p.rec.name;
+  }
+  return plans;
 }
 
 /* ---------- XML 도우미 ---------- */
@@ -781,9 +800,12 @@ async function runSplit(buf){
   const plans = dataRows.map(row => {
     const g = col => { const c = cellAt(row, col); return c ? cellText(c) : ""; };
     const rec = {orderNo:g(cols.orderNo), name:g(cols.name), contact:g(cols.contact), addr:g(cols.addr), qty:g(cols.qty), opt:g(cols.opt)};
+    const kFrom = colNum(cols.name), kTo = Math.max(kFrom, colNum(cols.addr));
+    rec.key = Array.from({length: kTo - kFrom + 1}, (_, i) => g(colName(kFrom + i)).trim()).join("\u0001");
     if(!String(rec.orderNo).trim() && !String(rec.name).trim() && !String(rec.opt).trim()) return {rec, outs:[{...rec}], changed:false, issues:[], blank:true};
     return planOrder(rec);
   });
+  nameLines(plans);
 
   /* 노란 배경 스타일 */
   const stylesRel = relByType("styles");
@@ -854,7 +876,11 @@ async function runSplit(buf){
   const finalRows = [];   // {el, clone}
   plans.forEach((p, k) => {
     const row = dataRows[k];
-    if(!p.changed){ finalRows.push({el:row, clone:false}); return; }
+    if(!p.changed){
+      if(p.renamed) setCell(row, cols.name, p.outs[0].name);
+      finalRows.push({el:row, clone:false});
+      return;
+    }
     const copies = p.outs.map((o, i) => i === 0 ? row : row.cloneNode(true));
     p.outs.forEach((o, i) => {
       const r = copies[i];
@@ -963,7 +989,7 @@ function setSMsg(text, kind){ const m = $("sMsg"); m.textContent = text; m.class
 
 function renderSplit(){
   const has = !!split.result;
-  const plans = has ? split.result.plans : SPLIT_SAMPLE.map(planOrder);
+  const plans = has ? split.result.plans : nameLines(SPLIT_SAMPLE.map(planOrder));
   const cols = has ? split.result.cols : {orderNo:"A", name:"B", contact:"C", addr:"F", qty:"H", opt:"K"};
   const head = has ? split.result.headText : SPLIT_SAMPLE_HEAD;
   $("sDlBtn").disabled = !has;
@@ -979,11 +1005,12 @@ function renderSplit(){
   }
 
   const body = $("sBody"); body.innerHTML = "";
-  let shown = 0, total = 0, changedCnt = 0, warnCnt = 0;
+  let shown = 0, total = 0, changedCnt = 0, warnCnt = 0, renamedCnt = 0;
   for(const p of plans){
     if(p.changed) changedCnt++;
+    if(p.renamed) renamedCnt++;
     if(p.issues.length) warnCnt++;
-    const lines = p.changed ? p.outs.map(o => ({...p.rec, ...o})) : [p.rec];
+    const lines = p.outs.map(o => ({...p.rec, ...o}));
     lines.forEach((line, i) => {
       total++;
       if(shown >= MAX_ROWS) return;
@@ -994,6 +1021,7 @@ function renderSplit(){
       const pill = document.createElement("span");
       if(!has){ pill.className = "pill sample"; pill.textContent = "예시"; }
       else if(p.changed){ pill.className = "pill split"; pill.textContent = `분리 ${i+1}/${lines.length}`; }
+      else if(p.renamed){ pill.className = "pill num"; pill.textContent = "번호"; }
       else if(p.issues.length){ pill.className = "pill warn"; pill.innerHTML = '<span class="dot"></span>확인'; }
       else { pill.className = "pill none"; pill.textContent = "—"; }
       st.appendChild(pill);
@@ -1006,6 +1034,7 @@ function renderSplit(){
         if(k === "orderNo" || k === "contact") cls.push("mono");
         if(k === "addr" || k === "opt") cls.push("wrapc");
         if(k === "qty") cls.push("num");
+        if(k === "name" && line.name !== p.rec.name) cls.push("renamed");
         if(v === "" || v == null){ cls.push("empty"); td.textContent = "—"; } else td.textContent = String(v);
         td.className = cls.join(" ");
         tr.appendChild(td);
@@ -1024,6 +1053,7 @@ function renderSplit(){
   $("sStats").innerHTML =
     `<span>주문 <b>${plans.length}</b>건 → <b>${total}</b>행</span>` +
     (changedCnt ? `<span class="pill split">분리 ${changedCnt}건</span>` : '<span>분리할 주문 없음</span>') +
+    (renamedCnt ? `<span class="pill num">번호만 ${renamedCnt}건</span>` : "") +
     (warnCnt ? `<span class="pill warn"><span class="dot"></span>확인 필요 ${warnCnt}건</span>` : "");
 }
 
